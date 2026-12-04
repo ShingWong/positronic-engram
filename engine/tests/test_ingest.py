@@ -64,7 +64,10 @@ def _did(e):
 def test_identity_objects_converge_across_records():
     e = _engine()
     rep = ingest_records(e, SCHEMA, RECS, stream="d:s")
-    assert rep.ingested == 4          # 3 members + 1 group episode
+    # With no classifier, arousal is 0.0 (not force-escalated 1.0): the
+    # singleton connect line and the delivery group episode encode, while the
+    # two delivery members are absorbed as redundant with the group text.
+    assert rep.ingested == 2          # 1 singleton + 1 delivery group episode
     assert rep.groups == 1            # the qmgr singleton emits no duplicate
     assert rep.skipped_no_clock == 1
     assert rep.sessions == 2          # two (ident, pid) pairs, not 3 lines

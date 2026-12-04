@@ -34,12 +34,11 @@ import logging
 import math
 import re
 import sqlite3
+import time
 import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
-
-logger = logging.getLogger(__name__)
 
 from .entities import extract_entities
 from .fuzzy import FlatVectorIndex, rrf_fuse
@@ -47,6 +46,8 @@ from .models import Event, EventResult, GateVerdict, Prediction, PruneReport, Ti
 from .store import SQLiteStore
 from .telemetry import Telemetry
 from .triggers import TriggerBus
+
+logger = logging.getLogger(__name__)
 
 
 def utcnow() -> datetime:
@@ -329,12 +330,11 @@ class MemoryEngine:
         #     obj_forget), prune first asks "is it still load-bearing?" —
         #     named in a consolidation episode since the last prune, OR
         #     re-sighted ≥2 times in real episodes since the last prune.
-        #     If yes → extend its clock (last_renewal_tau) instead of
-        #     forgetting. If no → forget on schedule. Retention is re-earned
-        #     each cycle: when the entity stops being mentioned (e.g. a
-        #     deployment target we've finished using), the check fails and it
-        #     decays naturally. Cost asymmetry: retaining is one row in
-        #     SQLite; losing is a full re-derivation.
+        #     If yes → record last_renewal_tau and defer forgetting for this
+        #     prune cycle (note: dmeas still measures from last_seen_tau, so
+        #     renewal currently acts as a one-cycle deferral rather than a
+        #     cumulative interval extension; see test_entities.py). If no →
+        #     forget on schedule. Retention is re-earned each cycle.
         #
         # Per-profile defaults:
         #   balanced   — human-ish: episodes fade on a workday scale.
@@ -646,12 +646,9 @@ class MemoryEngine:
                             canonical_name=canon, wall=event.wall,
                             tau=new_tau)
                         resolved.append((oid, kind, canon))
-                    # Written to BOTH: event.features for the caller's view,
-                    # rec.features for the stored one -- rec was built with a
-                    # copy at construction, so mutating the event alone would
-                    # store a record without its own participant list.
+                    # Written to rec.features only — never mutate the caller's
+                    # event.features dict in place.
                     refs = [f"{k}:{c}" for _, k, c in resolved]
-                    event.features.setdefault("object_refs", refs)
                     rec.features.setdefault("object_refs", refs)
                 if prof_name is not None:
                     # Prune resolves the profile per episode from this key,
@@ -659,7 +656,6 @@ class MemoryEngine:
                     # after the domain default would have expired it.
                     # Domain default stays unstamped: inheriting silently is
                     # correct, guessing loudly is not.
-                    event.features["retention_profile"] = prof_name
                     rec.features["retention_profile"] = prof_name
                 self.store.insert_episode(rec, domain_id)
                 episode_id = rec.id
@@ -811,15 +807,27 @@ class MemoryEngine:
             channels: list[list[str]] = []
             weights: list[float] = []
             fallback = False
+            cue_stream = cue.get("stream")
 
             if cue.get("embedding"):
-                # pick up embeddings persisted outside the encode path
-                # (direct store writes / other processes) before searching
-                for eid, vec in self.store.iter_embeddings():
-                    self.vec_index.add(eid, vec)
+                # Incrementally sync vectors persisted outside the encode path
+                # (direct store writes / other processes) without unpacking
+                # every BLOB or dirtying the cached matrix on unchanged stores.
+                db_emb_ids = self.store.embedding_ids()
+                loaded_ids = set(self.vec_index._vecs.keys())
+                missing = db_emb_ids - loaded_ids
+                removed = loaded_ids - db_emb_ids
+                if missing:
+                    for eid, vec in self.store.iter_embeddings(ids=missing):
+                        self.vec_index.add(eid, vec)
+                for eid in removed:
+                    self.vec_index.remove(eid)
+                vec_candidates = (self.store.embedding_ids(stream=cue_stream)
+                                  if cue_stream else None)
                 sim_floor = float(self.base_cfg["min_semantic_sim"])
                 hits = [(eid, s) for eid, s in
-                        self.vec_index.search(cue["embedding"], k=k * 3)
+                        self.vec_index.search(cue["embedding"], k=k * 3,
+                                              candidates=vec_candidates)
                         if s >= sim_floor]
                 if hits:
                     channels.append([eid for eid, _ in hits])
@@ -827,7 +835,8 @@ class MemoryEngine:
 
             text = cue.get("text")
             if text:
-                fts_ids = self.store.fts_search(text, k=k * 3)
+                fts_ids = self.store.fts_search(text, k=k * 3,
+                                                stream=cue_stream)
                 or_ids: list[str] = []
                 if consolidation:
                     # consolidation mode searches directly among
@@ -839,17 +848,23 @@ class MemoryEngine:
                     if terms:
                         or_ids = self.store.fts_search(
                             " OR ".join(f'"{t}"' for t in terms),
-                            k=k * 4, kind="consolidation")
+                            k=k * 4, kind="consolidation", stream=cue_stream)
                 elif not fts_ids:
-                    # FTS5 implicit-AND: every space-separated token must
-                    # co-occur, so a sentence-level cue matches nothing and
-                    # the recency fallback swallows the recall with self-echo.
-                    # Retry with a term-bag OR so partial matches surface.
+                    # First retry with quoted-AND so identifiers containing
+                    # FTS5 syntax characters (e.g. "persona-bot", "web2:8000")
+                    # match with AND precision instead of failing on syntax.
+                    # If that still matches nothing, retry with a term-bag OR
+                    # so sentence-level partial matches surface.
                     terms = [t for t in re.split(r"[^\w]+", text.lower())
-                             if len(t) > 1 and t not in self._FTS_STOP]
+                             if (len(t) > 1 or t.isdigit()) and t not in self._FTS_STOP]
                     if terms:
-                        or_ids = self.store.fts_search(
-                            " OR ".join(f'"{t}"' for t in terms), k=k * 3)
+                        fts_ids = self.store.fts_search(
+                            " ".join(f'"{t}"' for t in terms),
+                            k=k * 3, stream=cue_stream)
+                        if not fts_ids:
+                            or_ids = self.store.fts_search(
+                                " OR ".join(f'"{t}"' for t in terms),
+                                k=k * 3, stream=cue_stream)
                 if fts_ids:
                     channels.append(fts_ids)
                     weights.append(1.0)
@@ -867,8 +882,8 @@ class MemoryEngine:
                 # stream; otherwise searched across all domains, because an
                 # identity is global in a way text is not.
                 did = None
-                if cue.get("stream"):
-                    srow = self.store.get_stream(cue["stream"]) or {}
+                if cue_stream:
+                    srow = self.store.get_stream(cue_stream) or {}
                     did = srow.get("domain_id")
                 obj_ids: list[str] = []
                 if did is not None:
@@ -887,19 +902,10 @@ class MemoryEngine:
                     channels.append(obj_ids)
                     weights.append(1.4)
 
-            if not channels:
-                fallback = True
-                rec_ids = self.store.recent_candidates(k * 3,
-                                                       stream=cue.get("stream"))
-                if rec_ids:
-                    channels.append(rec_ids)
-                    weights.append(1.0)
-
-            eps_by_id: dict[str, Any] = {}
-            # Drop superseded episodes from every channel before fusion (the
-            # vector channel reads the embedding table directly, so filtering
-            # at the FTS source alone cannot reach it). One indexed read per
-            # activate; dead copies never occupy fused slots or top-k.
+            # Drop superseded episodes from every relevance channel BEFORE
+            # checking whether we need the recency fallback (the vector channel
+            # reads the embedding table directly, so filtering at the FTS
+            # source alone cannot reach it).
             all_ids = [eid for ch in channels for eid in ch]
             sup_ids = self.store.superseded_ids(all_ids)
             if sup_ids:
@@ -911,6 +917,16 @@ class MemoryEngine:
                     if live_ch:
                         channels.append(live_ch)
                         weights.append(w)
+
+            if not channels:
+                fallback = True
+                rec_ids = self.store.recent_candidates(k * 3,
+                                                       stream=cue_stream)
+                if rec_ids:
+                    channels.append(rec_ids)
+                    weights.append(1.0)
+
+            eps_by_id: dict[str, Any] = {}
             for ch in channels:
                 for eid in ch:
                     if eid not in eps_by_id:
@@ -918,45 +934,12 @@ class MemoryEngine:
                         if full:
                             eps_by_id[eid] = full
 
-            fused = rrf_fuse(channels, k=k if not consolidation else k * 4,
-                         weights=weights)
+            # Fuse a wider pool before applying participant_boost so a boosted
+            # candidate just outside top-k can still climb into the top-k.
+            pool_k = k * 4 if consolidation else max(k * 2, k + 8)
+            fused = rrf_fuse(channels, k=pool_k, weights=weights)
             persons = set(cue.get("persons") or [])
-            # H18 relationship gain, finally fed. Retrieval is the evidence:
-            # an episode that keeps being recalled is worth more at encode
-            # time. Before this, `weight` stayed at its 0.5 default for the
-            # life of the database -- nothing in the engine ever wrote it,
-            # `set_person_weight` and `bump_miss_cost` had no call sites, and
-            # an existing test set the weight by hand. `w_gain` was therefore
-            # an inert knob contributing a constant to the gate score.
-            #
-            # Ranked-weighted, and only for results the caller actually gets
-            # back, so a large k that is then truncated cannot inflate it.
-            # Only credit retrieval that actually MATCHED. When both
-            # relevance channels came back empty the recency fallback
-            # answered instead -- a query for 'qqzzxx nonexistent' returns
-            # the most recent episodes -- and `fallback` marks that. Crediting
-            # it taught the brain that whoever happened to be recent matters,
-            # which is noise, not evidence: measured as 20 identities gaining
-            # weight from a nonsense query. The fallback is still the right
-            # answer for a caller browsing by recency; it is not evidence that
-            # anything was recalled on request.
             cue_objs = set(cue.get("objects") or [])
-            for rank, eid in enumerate(fused[:self._honor_window], 1):
-                ep = eps_by_id.get(eid)
-                if ep and not consolidation and not fallback:
-                    self.store.honor_persons(
-                        ep.persons or [],
-                        weight=float(self.base_cfg["honor_credit"]) / rank)
-                    ep_did = (self.store.get_stream(ep.stream) or {})\
-                        .get("domain_id")
-                    if ep_did is not None:
-                        self.store.honor_objects(
-                            self.store.object_ids_for_refs(
-                                domain_id=int(ep_did),
-                                refs=(ep.features or {})
-                                .get("object_refs")),
-                            weight=float(
-                                self.base_cfg["honor_credit"]) / rank)
             out = []
             for rank, eid in enumerate(fused, 1):
                 ep = eps_by_id.get(eid)
@@ -1007,6 +990,28 @@ class MemoryEngine:
                 cons = [d for d in out if d["kind"] == "consolidation"]
                 live = [d for d in out if d["kind"] != "consolidation"]
                 out = (cons + live)[:k]
+            else:
+                out = out[:k]
+
+            # H18 relationship gain: credit only the final returned results,
+            # and never credit recency-fallback results.
+            if not consolidation and not fallback:
+                for rank, d in enumerate(out[:self._honor_window], 1):
+                    ep = eps_by_id.get(d["episode_id"])
+                    if ep:
+                        self.store.honor_persons(
+                            ep.persons or [],
+                            weight=float(self.base_cfg["honor_credit"]) / rank)
+                        ep_did = (self.store.get_stream(ep.stream) or {})\
+                            .get("domain_id")
+                        if ep_did is not None:
+                            self.store.honor_objects(
+                                self.store.object_ids_for_refs(
+                                    domain_id=int(ep_did),
+                                    refs=(ep.features or {})
+                                    .get("object_refs")),
+                                weight=float(
+                                    self.base_cfg["honor_credit"]) / rank)
             if context_window and out:
                 for d in out:
                     eid = d["episode_id"]
@@ -1168,12 +1173,11 @@ class MemoryEngine:
         if days <= 0 or not stream:
             return base
         first, count = self._rate_stamps.get(stream, (0.0, 0))
-        now = time.time()
-        if not first:
-            self._rate_stamps[stream] = (now, 1)
+        if not first or count < 1:
             return base
+        now = time.time()
         elapsed_days = (now - first) / 86400.0
-        if elapsed_days <= 0 or count < 1:
+        if elapsed_days <= 0:
             return base
         return max(floor, min(base, int(count / elapsed_days * days)))
 
@@ -1258,7 +1262,8 @@ class MemoryEngine:
         return self.tel.summary_line()
 
     # -----------------------------------------------------------------------
-    def _dedup_pass(self, domain: str | None = None) -> int:
+    def _dedup_pass(self, domain: str | None = None, *,
+                    _demoted: set[str] | None = None) -> int:
         """Collapse near-copies into the episode that came first.
 
         The gate decides what is INTERESTING to admit; this decides what is
@@ -1274,12 +1279,11 @@ class MemoryEngine:
         Two structures, because the two duplicate kinds cost wildly
         different amounts:
 
-        * EXACT duplicates are caught by hashing the normalised term set,
-          O(n) and independent of distance. Measured: 94.1% of mx1's
-          duplication is exact, so this is the bulk of the work.
+        * EXACT duplicates are caught by hashing the normalised term set +
+          actors + objects and checking time proximity against that key's
+          own last surviving timestamp, O(n) and independent of window size.
         * NEAR duplicates need comparison, so they are bounded by
-          `dedup_window` and a copy arriving later than that escapes.
-          Measured: 5.3% of mx1, and the remainder on the varied corpora.
+          `dedup_window` and also require time proximity within `span`.
 
         Merge semantics reuse `prune_merge`'s vocabulary -- demote to
         `day_token` and clear `subject_norm` -- so a copy occupies no
@@ -1288,100 +1292,55 @@ class MemoryEngine:
         Returns the number of episodes demoted.
         """
         window = max(1, int(self.base_cfg.get("dedup_window", 200)))
-        # Two events further apart than this are separate occurrences even
-        # when the words and the actor match. A day is the default: long
-        # enough to catch a log line repeated within an incident, short
-        # enough that "initial revision" in 1990 and 1995 stay distinct.
         span = float(self.base_cfg.get("dedup_span_seconds", 86400))
         did = self.store.get_domain_id(domain) if domain else None
-        # Per-EPISODE profile, not one profile for the sweep. Resolving a
-        # single profile for the whole pass meant a caller that passed no
-        # domain got the default profile's threshold, so an ARCHIVAL domain
-        # would still have been swept -- found by a test asserting archival
-        # drops nothing, which caught 19 merges it should not have made.
-        seen: set[tuple] = set()
+        seen_wall: dict[tuple, float] = {}
         recent: deque[tuple] = deque(maxlen=window)
-        window_actors: set[tuple] = set()
-        window_objs: set[tuple] = set()
         thresh_cache: dict = {}
         merged = 0
         for ep in self.store.iter_episodes(ordered=True):
             if did is not None and ep.domain_id != did:
                 continue
-            # Both lookups are loop-invariant and were costing two SQL
-            # round-trips PER EPISODE -- measured 11,842 `SELECT * FROM
-            # domain` on an 11,840-episode prune. Memoise the whole
-            # resolution to a threshold, since that is all it is used for.
-            thresh = thresh_cache.get(ep.domain_id, _MISS)
-            if thresh is _MISS:
-                edid = ep.domain_id if ep.domain_id is not None else \
-                    (self.store.get_stream(ep.stream) or {}).get("domain_id")
-                pname = (self.store.get_domain(edid) or {}).get(
-                    "retention_profile") if edid is not None else None
-                pname = pname or self.base_cfg.get("retention_profile",
-                                                   "balanced")
-                thresh = self.retention_profiles.get(pname, {}).get("dedup_sim")
-                thresh_cache[ep.domain_id] = thresh
+            # Per-episode profile overrides domain default (e.g. an episode
+            # stamped "archival" must never be deduped inside a non-archival
+            # domain).
+            stamped = (ep.features or {}).get("retention_profile")
+            if isinstance(stamped, str) and stamped in self.retention_profiles:
+                thresh = self.retention_profiles[stamped].get("dedup_sim")
+            else:
+                ckey = (ep.domain_id,
+                        ep.stream if ep.domain_id is None else None)
+                thresh = thresh_cache.get(ckey, _MISS)
+                if thresh is _MISS:
+                    edid = ep.domain_id if ep.domain_id is not None else \
+                        (self.store.get_stream(ep.stream) or {}).get("domain_id")
+                    pname = (self.store.get_domain(edid) or {}).get(
+                        "retention_profile") if edid is not None else None
+                    pname = pname or self.base_cfg.get("retention_profile",
+                                                       "balanced")
+                    thresh = self.retention_profiles.get(pname, {}).get(
+                        "dedup_sim")
+                    thresh_cache[ckey] = thresh
             if thresh is None:
                 continue                 # archival: nothing is ever dropped
             terms = self._terms_of_episode(ep)
             if not terms:
                 continue
-            # Content, actor AND a separation test. Each of the first two
-            # was added because measurement demanded it, and the third for
-            # the same reason.
-            #
-            #   actor: content alone destroys records. On pvl, 100% of
-            #     same-text groups were a DIFFERENT person at a different
-            #     time -- 6 appointments sharing text, 6 distinct visitors.
-            #     Content-only merging destroyed 471 of them.
-            #
-            #   span: content+actor still drops facts. On git, 86 episodes
-            #     merged where the same text recurred across up to 3972
-            #     days; one group collapsed 31 real commits into one,
-            #     including "initial revision" appearing in 1990 and again
-            #     in 1995. Those are different commits.
-            #
-            # So two events merge only if they are close enough in time to
-            # be plausibly the SAME occurrence. Past `dedup_span_seconds`
-            # they are separate events that happen to share wording, and
-            # keeping them is right: a few more duplicates is the cheap
-            # mistake, a dropped fact is not.
-            # The object component is read from stored features, not from
-            # a per-episode sightings lookup -- the scan already costs 1.5M
-            # generator calls at 11,840 episodes, and a query per episode
-            # would multiply it. Same text on different sessions is a
-            # different occurrence, full stop.
             objs = tuple(sorted(
                 (ep.features or {}).get("object_refs") or ()))
             key = (terms, tuple(sorted(ep.persons or ())), objs)
             wall = ep.wall.timestamp()
-            # O(1) actor membership, maintained with the deque. The scan
-            # cost 1.5M generator calls at 11,840 episodes -- O(window) per
-            # episode to answer a set lookup.
-            same_actor = key[1] in window_actors and key[2] in window_objs
-            close = recent and (wall - recent[-1][2]) <= span
-            if key in seen and not (same_actor and close):
-                dup = False                      # a distinct occurrence
-            elif key in seen:
+            prev_wall = seen_wall.get(key)
+            if prev_wall is not None and abs(wall - prev_wall) <= span:
                 dup = True
             else:
-                # Prefilter by size before computing Jaccard. Two sets can
-                # only reach similarity t if their sizes are within a factor
-                # of (1+t)/(1-t): |A n B| <= min(|A|,|B|), so
-                #   t(|A|+|B|-|A n B|) <= min(|A|,|B|)
-                # gives a necessary condition that rejects almost every
-                # candidate with two integer comparisons instead of a set
-                # intersection.
-                #
-                # Measured at 6,429 episodes: 1.25M generator calls and 3.4s,
-                # the single largest item in prune. The intersection itself
-                # is the expensive part; the size test avoids computing it.
                 lo_t = (1.0 - thresh) / (1.0 + thresh)
                 qn_ = len(key[0])
                 dup = False
                 for r_ in recent:
                     if r_[1] != key[1] or r_[3] != key[2]:
+                        continue
+                    if abs(wall - r_[2]) > span:
                         continue
                     m_ = len(r_[0])
                     if not (m_ * lo_t <= qn_ <= m_ / lo_t):
@@ -1391,22 +1350,15 @@ class MemoryEngine:
                         dup = True
                         break
             if dup:
-                self.store.update_episode(str(ep.id), level="day_token",
+                eid_str = str(ep.id)
+                self.store.update_episode(eid_str, level="day_token",
                                           subject_norm=None)
+                if _demoted is not None:
+                    _demoted.add(eid_str)
                 merged += 1
                 continue
-            # Only NON-duplicates enter the window. An earlier version
-            # appended unconditionally, which let copies into the window and
-            # changed every later comparison -- measured as deduped 120 ->
-            # 126 on git. Same shape as the committed scan, so the A/B is
-            # exact.
-            seen.add(key)
-            if len(recent) == window:          # deque evicts the head next
-                window_actors.discard(recent[0][1])
-                window_objs.discard(recent[0][3])
+            seen_wall[key] = wall
             recent.append((terms, key[1], wall, key[2]))
-            window_actors.add(key[1])
-            window_objs.add(key[2])
         return merged
 
     @staticmethod
@@ -1556,180 +1508,154 @@ class MemoryEngine:
         except sqlite3.Error:            # nested batch, or no transaction
             batched = False
 
-        # Garbage collection, same rationale as the gain decay above: a
-        # housekeeping task on an existing pass, so it needs no timer. The
-        # gate admits what is interesting; this decides what is worth
-        # keeping. Measured on mx1 it reclaims 87.4% of stored episodes while
-        # leaving 1.0-9.0% of the three varied corpora untouched.
-        # One transaction for the whole pass. Measured at 11,840 episodes:
-        # 46,252 SQL executes and ~8s of the prune's 26s, because every
-        # demotion called write_residue() and update_episode(), and EACH
-        # committed. The batch primitive already existed and prune simply
-        # was not using it -- so the pass that is supposed to be cheap
-        # housekeeping was paying a disk sync per episode.
-        rep["deduped"] = self._dedup_pass(domain=domain)
-        # Idle accrual: tau is an experiential clock, so silence has to move
-        # it or a quiet agent never ages. Credited per stream, from the time
-        # since that stream's last event to `wall_now`. Default 0.0 preserves
-        # the previous behaviour exactly -- tau as a pure event tally -- so
-        # this is opt-in until the rate is calibrated.
+        try:
+            demoted_ids: set[str] = set()
+            rep["deduped"] = self._dedup_pass(domain=domain,
+                                              _demoted=demoted_ids)
 
-
-        dom_cache: dict[int, dict] = {}
-        stream_now: dict[str, float] = {}
-        domain_row: dict[int, dict | None] = {}
-        for ep in eps:
-            if wall_axis:
-                # ep.wall is a datetime; age on the wall clock in DAYS so S
-                # (from the retention profile) reads in the same day units.
-                ep_wall = ep.wall
-                if hasattr(ep_wall, "timestamp"):
-                    age_days = (wall_base - ep_wall.timestamp()) / 86400.0
-                else:  # pragma: no cover - defensive
-                    age_days = float(wall_base) / 86400.0
-                now = age_days
-            else:
-                # Loop-invariant per stream, so memoise it. Measured at
-                # 11,840 episodes: 11,840 identical `SELECT tau,mono FROM
-                # stream` round-trips, one per episode. Same for the domain
-                # lookup below. Two statements per episode that could not
-                # differ within a single pass.
-                if tau_now is not None:
-                    now = tau_now
+            dom_cache: dict[int, dict] = {}
+            stream_now: dict[str, float] = {}
+            domain_row: dict[int, dict | None] = {}
+            for ep in eps:
+                if str(ep.id) in demoted_ids:
+                    continue
+                if wall_axis:
+                    # ep.wall is a datetime; age on the wall clock in DAYS so S
+                    # (from the retention profile) reads in the same day units.
+                    ep_wall = ep.wall
+                    if hasattr(ep_wall, "timestamp"):
+                        age_days = (wall_base - ep_wall.timestamp()) / 86400.0
+                    else:  # pragma: no cover - defensive
+                        age_days = float(wall_base) / 86400.0
+                    now = age_days
                 else:
-                    cached = stream_now.get(ep.stream)
-                    if cached is None:
-                        cached = self.store.stream_time(ep.stream)[0]
-                        stream_now[ep.stream] = cached
-                    now = cached
-            if ep.tier is Tier.FLASHBULB or math.isinf(ep.strength):
-                continue
-            # Per-episode profile first, domain default otherwise. The
-            # episode carries what its class declared; the domain is what
-            # everything else inherits. An unknown stamped name cannot occur
-            # -- new_event raises on unknown profiles -- so no fallback
-            # branch here, which would be a second silent default.
-            stamped = (ep.features or {}).get("retention_profile")
-            if isinstance(stamped, str) and stamped in self.retention_profiles:
-                P = self.retention_profiles[stamped]
+                    if tau_now is not None:
+                        now = tau_now
+                    else:
+                        cached = stream_now.get(ep.stream)
+                        if cached is None:
+                            cached = self.store.stream_time(ep.stream)[0]
+                            stream_now[ep.stream] = cached
+                        now = cached
+                if ep.tier is Tier.FLASHBULB or math.isinf(ep.strength):
+                    continue
+                stamped = (ep.features or {}).get("retention_profile")
+                if isinstance(stamped, str) and stamped in self.retention_profiles:
+                    P = self.retention_profiles[stamped]
+                else:
+                    d_id = ep.domain_id if ep.domain_id is not None else \
+                        (self.store.get_stream(ep.stream) or {}).get("domain_id")
+                    if d_id not in dom_cache:
+                        if d_id not in domain_row:
+                            domain_row[d_id] = self.store.get_domain(d_id) \
+                                if d_id is not None else None
+                        row = domain_row[d_id]
+                        pname = (row or {}).get("retention_profile") or \
+                            self.base_cfg.get("retention_profile", "balanced")
+                        dom_cache[d_id] = self.retention_profiles[pname]
+                    P = dom_cache[d_id]
+                p_merge, p_expire = P["prune_merge"], P["prune_expire"]
+                if p_merge is None or p_expire is None:
+                    continue                        # archival: episodes immortal
+                if wall_axis:
+                    age = max(0.0, now)
+                else:
+                    age = max(0.0, now - ep.tau)
+                retain = math.exp(-(age / max(ep.strength, 1e-9)))
+                if retain < p_expire:
+                    self.store.write_residue(str(ep.id), usage_count=1,
+                                             persons=ep.persons,
+                                             anchor_edges=int(ep.is_anchor))
+                    self.store.update_episode(str(ep.id), level="week_token",
+                                              subject_norm=None)
+                    rep["expired"] += 1
+                    rep["residues"] += 1
+                    rep["week_merged"] += 1
+                elif retain < p_merge:
+                    self.store.update_episode(str(ep.id), level="day_token",
+                                              subject_norm=None)
+                    rep["day_merged"] += 1
+
+            # ---- H15 applied to OBJECTS: dormancy -> forgetting ------------
+            # Per-DOMAIN profile resolves each object's horizons (mixed brains
+            # supported). Repetition protects: >=3 sightings earn 3x horizons.
+            rep["objects_dormant"] = 0
+            rep["objects_forgotten"] = 0
+            rep["objects_renewed"] = 0
+            obj_sql = (
+                "SELECT o.id, o.status, o.domain_id, o.canonical_name, "
+                "o.first_seen_tau fst, o.last_renewal_tau ren, "
+                "COALESCE(o.last_seen_tau, o.first_seen_tau) lst, "
+                "COALESCE(o.last_seen_wall, o.first_seen_wall) lsw, "
+                "COALESCE(s.sightings,0) sx FROM object o LEFT JOIN "
+                "(SELECT object_id, COUNT(*) sightings FROM object_sighting "
+                "GROUP BY object_id) s ON s.object_id=o.id "
+                "WHERE o.status != 'forgotten'")
+            if domain and did is not None:
+                dom_rows = self.store.conn.execute(
+                    obj_sql + " AND o.domain_id=?", (did,)).fetchall()
             else:
-                d_id = ep.domain_id if ep.domain_id is not None else \
-                    (self.store.get_stream(ep.stream) or {}).get("domain_id")
+                dom_rows = self.store.conn.execute(obj_sql).fetchall()
+            dom_cache = {}
+            now_cache: dict[int, float] = {}
+            for r in dom_rows:
+                d_id = int(r["domain_id"])
                 if d_id not in dom_cache:
-                    if d_id not in domain_row:
-                        domain_row[d_id] = self.store.get_domain(d_id) \
-                            if d_id is not None else None
-                    row = domain_row[d_id]
-                    pname = (row or {}).get("retention_profile") or \
+                    row = self.store.get_domain(d_id) or {}
+                    pname = row.get("retention_profile") or \
                         self.base_cfg.get("retention_profile", "balanced")
                     dom_cache[d_id] = self.retention_profiles[pname]
+                    if tau_now is not None:
+                        now_cache[d_id] = tau_now
+                    else:
+                        _row = self.store.conn.execute(
+                            "SELECT COALESCE(MAX(tau),0.0) t FROM stream "
+                            "WHERE domain_id=?", (d_id,)).fetchone()
+                        now_cache[d_id] = float(_row["t"] or 0.0)
                 P = dom_cache[d_id]
-            p_merge, p_expire = P["prune_merge"], P["prune_expire"]
-            if p_merge is None or p_expire is None:
-                continue                        # archival: episodes immortal
-            # Age floors at zero: an episode newer than `now` (explicit tau_now
-            # below the stream head, a backdated prune, a future wall stamp)
-            # has not decayed at all. Without the floor, a negative age
-            # makes the exponent positive and math.exp overflows --
-            # measured as OverflowError on a 30k-line brain pruned at
-            # tau_now=2000 with episodes at tau 136k. retain=1.0 keeps them,
-            # which is the only honest answer: the future cannot have decayed.
-            if wall_axis:
-                # now = wall age in DAYS (see the wall branch above); strength
-                # S reads in the same day units, so the profile's S_base is a
-                # day-scale horizon on this axis with no re-denomination.
-                age = max(0.0, now)
-            else:
-                age = max(0.0, now - ep.tau)
-            retain = math.exp(-(age / max(ep.strength, 1e-9)))
-            if retain < p_expire:
-                self.store.write_residue(str(ep.id), usage_count=1,
-                                         persons=ep.persons,
-                                         anchor_edges=int(ep.is_anchor))
-                self.store.update_episode(str(ep.id), level="week_token",
-                                          subject_norm=None)
-                rep["expired"] += 1
-                rep["residues"] += 1
-                rep["week_merged"] += 1
-            elif retain < p_merge:
-                self.store.update_episode(str(ep.id), level="day_token",
-                                          subject_norm=None)
-                rep["day_merged"] += 1
-
-        # ---- H15 applied to OBJECTS: dormancy -> forgetting ----------------
-        # Per-DOMAIN profile resolves each object's horizons (mixed brains
-        # supported). Repetition protects: >=3 sightings earn 3x horizons.
-        rep["objects_dormant"] = 0
-        rep["objects_forgotten"] = 0
-        rep["objects_renewed"] = 0
-        dom_rows = self.store.conn.execute(
-            "SELECT o.id, o.status, o.domain_id, o.canonical_name, "
-            "o.first_seen_tau fst, o.last_renewal_tau ren, "
-            "COALESCE(o.last_seen_tau, o.first_seen_tau) lst, "
-            "COALESCE(o.last_seen_wall, o.first_seen_wall) lsw, "
-            "COALESCE(s.sightings,0) sx FROM object o LEFT JOIN "
-            "(SELECT object_id, COUNT(*) sightings FROM object_sighting "
-            "GROUP BY object_id) s ON s.object_id=o.id "
-            "WHERE o.status != 'forgotten'").fetchall()
-        dom_cache = {}
-        now_cache: dict[int, float] = {}
-        for r in dom_rows:
-            d_id = int(r["domain_id"])
-            if d_id not in dom_cache:
-                row = self.store.get_domain(d_id) or {}
-                pname = row.get("retention_profile") or \
-                    self.base_cfg.get("retention_profile", "balanced")
-                dom_cache[d_id] = self.retention_profiles[pname]
-                if tau_now is not None:
-                    now_cache[d_id] = tau_now
+                od, of_ = P["obj_dormant"], P["obj_forget"]
+                if od is None or of_ is None:
+                    continue                        # archival: objects immortal
+                mult = 3.0 if r["sx"] >= 3 else 1.0
+                if wall_axis:
+                    dmeas = self._wall_age_days(wall_base, r["lsw"])
                 else:
-                    _row = self.store.conn.execute(
-                        "SELECT COALESCE(MAX(tau),0.0) t FROM stream "
-                        "WHERE domain_id=?", (d_id,)).fetchone()
-                    now_cache[d_id] = float(_row["t"] or 0.0)
-            P = dom_cache[d_id]
-            od, of_ = P["obj_dormant"], P["obj_forget"]
-            if od is None or of_ is None:
-                continue                        # archival: objects immortal
-            mult = 3.0 if r["sx"] >= 3 else 1.0
-            if wall_axis:
-                # Plain timestamp index: age by calendar time since the last
-                # sighting. No renewal — see prune()'s docstring. A missing wall
-                # stamp falls back to the creation stamp, and a missing one of
-                # those is treated as infinitely stale rather than never stale.
-                dmeas = self._wall_age_days(wall_base, r["lsw"])
-            else:
-                dmeas = now_cache[d_id] - float(r["lst"] or 0)
-            if dmeas >= of_ * mult and (
-                    r["status"] != "stable" or of_ * mult >= 75 * mult):
-                # load-bearing check: if the entity is still named in recent
-                # consolidations (or heavily re-sighted since the last prune),
-                # extend its TTL instead of forgetting it (spaced repetition,
-                # after Ebbinghaus + Rescorla-Wagner — retention re-earned
-                # each cycle, never permanent).
-                if not wall_axis and self._renew_load_bearing(
-                        dom_cache, d_id, r, now_cache):
-                    rep["objects_renewed"] += 1
-                else:
-                    self.store.set_object_status(str(r["id"]), "forgotten")
-                    rep["objects_forgotten"] += 1
-            elif dmeas >= od * mult and r["status"] not in ("stable", "dormant"):
-                self.store.set_object_status(str(r["id"]), "dormant")
-                rep["objects_dormant"] += 1
+                    dmeas = now_cache[d_id] - float(r["lst"] or 0)
+                if dmeas >= of_ * mult and (
+                        r["status"] != "stable" or of_ * mult >= 75 * mult):
+                    if not wall_axis and self._renew_load_bearing(
+                            dom_cache, d_id, r, now_cache):
+                        rep["objects_renewed"] += 1
+                    else:
+                        self.store.set_object_status(str(r["id"]), "forgotten")
+                        rep["objects_forgotten"] += 1
+                elif dmeas >= od * mult and r["status"] not in ("stable", "dormant"):
+                    self.store.set_object_status(str(r["id"]), "dormant")
+                    rep["objects_dormant"] += 1
 
-        # advance the prune boundary: consolidations/sightings written before
-        # this pass are "old" — load-bearing is re-earned strictly each cycle.
-        self._renew_cache = None      # prune_boundary moved; rebuild next pass
-        if now_cache:
-            latest = max(now_cache.values())
-            self.store.conn.execute(
-                "INSERT INTO meta(k,v) VALUES('prune_boundary', ?) "
-                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                (str(latest),))
+            # Advance prune boundaries per domain so a hot domain never closes
+            # the renewal window for a quieter domain.
+            self._renew_cache = None
+            for d_id, d_now in now_cache.items():
+                self.store.conn.execute(
+                    "INSERT INTO meta(k,v) VALUES(?, ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (f"prune_boundary:{d_id}", str(d_now)))
+            if now_cache and not domain:
+                latest = max(now_cache.values())
+                self.store.conn.execute(
+                    "INSERT INTO meta(k,v) VALUES('prune_boundary', ?) "
+                    "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (str(latest),))
+
             if batched:
                 self.store.commit_batch()
             else:
                 self.store._commit()
+        except Exception:
+            if batched:
+                self.store.rollback_batch()
+            raise
 
         return PruneReport(**rep)
 
@@ -1805,21 +1731,31 @@ class MemoryEngine:
         # The consolidation names are fetched once into memory and matched in
         # Python. That is the same answer the LIKE did -- it is a substring
         # test either way -- without re-scanning the table per object.
-        cache = getattr(self, "_renew_cache", None)
+        cache_map = self._renew_cache
+        if cache_map is None:
+            cache_map = {}
+            self._renew_cache = cache_map
+        cache = cache_map.get(d_id)
         if cache is None:
-            last_prune = float(self.store.conn.execute(
-                "SELECT COALESCE(MAX(v), 0.0) FROM meta "
-                "WHERE k='prune_boundary'").fetchone()[0] or 0.0)
+            row = self.store.conn.execute(
+                "SELECT v FROM meta WHERE k=?",
+                (f"prune_boundary:{d_id}",)).fetchone()
+            if row is None:
+                row = self.store.conn.execute(
+                    "SELECT v FROM meta WHERE k='prune_boundary'").fetchone()
+            last_prune = float(row[0]) if row and row[0] is not None else 0.0
             cons = [str(x["features_json"] or "") for x in self.store.conn.execute(
                 "SELECT features_json FROM episode "
                 "WHERE kind='consolidation' AND tau > ?", (last_prune,))]
             cache = {"last_prune": last_prune, "cons": cons}
-            self._renew_cache = cache
+            cache_map[d_id] = cache
         last_prune = cache["last_prune"]
-        # 1) consolidation mentions since last prune
-        hit = any(name in blob for blob in cache["cons"])
+        # 1) consolidation mentions since last prune (token-bounded so short
+        # names like "web2" do not falsely match "web20").
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])")
+        hit = any(pat.search(blob) for blob in cache["cons"])
         # 2) re-sightings in real episodes since last prune
-        if hit == 0:
+        if not hit:
             sx = self.store.conn.execute(
                 "SELECT COUNT(*) c FROM episode e "
                 "JOIN object_sighting os ON os.episode_id = e.id "
@@ -1841,6 +1777,3 @@ class MemoryEngine:
 
 def actual_key_val_ok(actual, expected) -> bool:
     return actual is not None and str(actual) == str(expected)
-
-
-import time

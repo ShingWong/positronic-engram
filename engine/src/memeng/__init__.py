@@ -22,4 +22,4 @@
 # along with this program. If not, see <https://gnu.org>.
 # =====================================================================
 
-"""models re-export shim"""
+"""memeng — Positronic polytemporal cognitive engram memory engine."""

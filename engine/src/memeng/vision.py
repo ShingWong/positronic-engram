@@ -47,31 +47,43 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def dhash_hex(img_bytes: bytes, size: int = 8) -> str | None:
-    """Difference hash: grayscale, resize to (size+1, size), compare adjacent.
-    Returns 16-hex-char string (64 bits) or None if not decodable as image."""
+def _decode_dhash_and_size(
+    img_bytes: bytes, size: int = 8
+) -> tuple[str | None, int | None, int | None]:
+    """Decode once and return (dhash_hex, width, height) or (None, None, None)."""
     try:
         import io
 
         from PIL import Image
         img = Image.open(io.BytesIO(img_bytes))
-        img = img.convert("L").resize((size + 1, size))
-        px = list(img.getdata())
+        w, h = img.size
+        gray = img.convert("L").resize((size + 1, size))
+        px = list(gray.getdata())
         bits = []
         for row in range(size):
             for col in range(size):
                 left = px[row * (size + 1) + col]
                 right = px[row * (size + 1) + col + 1]
                 bits.append("1" if left > right else "0")
-        return f"{int(''.join(bits), 2):0{size * size // 4}x}"
-    except (OSError, ValueError, TypeError):
-        return None
+        return f"{int(''.join(bits), 2):0{size * size // 4}x}", w, h
+    except (ImportError, OSError, ValueError, TypeError):
+        return None, None, None
+
+
+def dhash_hex(img_bytes: bytes, size: int = 8) -> str | None:
+    """Difference hash: grayscale, resize to (size+1, size), compare adjacent.
+    Returns 16-hex-char string (64 bits) or None if not decodable as image."""
+    phash, _, _ = _decode_dhash_and_size(img_bytes, size=size)
+    return phash
 
 
 def hamming(hex_a: str, hex_b: str) -> int:
     if not hex_a or not hex_b or len(hex_a) != len(hex_b):
         return 64
-    return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
+    try:
+        return (int(hex_a, 16) ^ int(hex_b, 16)).bit_count()
+    except ValueError:
+        return 64
 
 
 def classify_image(store, img_bytes: bytes,
@@ -95,34 +107,36 @@ def classify_image(store, img_bytes: bytes,
                 "bhash": bhash, "phash": known["phash"],
                 "seen_count": known["seen_count"] + 1}
 
-    phash = dhash_hex(img_bytes)
-    w = h = None
-    try:
-        import io
-
-        from PIL import Image
-        img = Image.open(io.BytesIO(img_bytes))
-        w, h = img.size
-    except (OSError, ValueError):
-        pass  # non-decodable -> phash is None below -> "not-image" verdict
+    phash, w, h = _decode_dhash_and_size(img_bytes)
 
     if phash is None:
         return {"verdict": "not-image", "action": "ignore",
                 "bhash": bhash, "phash": None}
 
-    # near-duplicate search over registered phashes
+    # Near-duplicate search over registered phashes. Skip flat/uniform images
+    # (all-zero dHash) so distinct blank or solid-color images do not collide.
     variant_of = None
-    for row in store.iter_image_phashes():
-        dist = hamming(phash, row["phash"] or "")
-        if dist <= 6:
-            variant_of = row
-            break
+    dist = 64
+    if phash != "0" * len(phash):
+        for row in store.iter_image_phashes():
+            rph = row["phash"] or ""
+            if rph == "0" * len(phash):
+                continue
+            dist = hamming(phash, rph)
+            if dist <= 6:
+                variant_of = row
+                break
 
     small = (w is not None and max(w, h) <= 350 and len(img_bytes) <= 120_000)
 
     if variant_of:
         store.bump_image_seen(variant_of["bhash"])
         store.set_image_classification(variant_of["bhash"], "signature")
+        # Register the variant's exact bhash too so future copies hit the O(1)
+        # bhash lookup instead of re-decoding and re-scanning all phashes.
+        store.register_image(bhash=bhash, phash=phash, width=w, height=h,
+                             nbytes=len(img_bytes), sender_pid=sender_pid,
+                             classification="signature")
         return {"verdict": "variant-known", "action": "skip",
                 "classification": "signature", "bhash": bhash,
                 "phash": phash, "variant_distance": dist,

@@ -1,6 +1,25 @@
 # =====================================================================
-# Project Positronic
+# Project Positronic — Polytemporal Cognitive Engram Memory Substrate
 # Copyright (C) 2026 Shing Wong. All Rights Reserved.
+# =====================================================================
+# This program is DUAL-LICENSED. You may redistribute and/or modify it
+# under the terms of the GNU Affero General Public License as published by the
+# Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version.
+#
+# Alternatively, commercial entities, multi-tenant instances, and Managed
+# Service Providers (MSPs) may utilize this program under a separate,
+# proprietary Commercial License Waiver issued directly by the copyright
+# holder, completely exempt from the network-use copyleft restrictions of
+# the AGPLv3 Section 13.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://gnu.org>.
 # =====================================================================
 
 """Schema-driven log ingestion: validated schema in, identity-keyed objects out.
@@ -282,6 +301,8 @@ def ingest_records(engine, schema: dict, records: Iterable[dict], *,
     for kind in (SESSION_KIND, MESSAGE_KIND):
         store.conn.execute("INSERT OR IGNORE INTO lu_kind_object(name) "
                            "VALUES (?)", (kind,))
+    store.conn.execute("INSERT OR IGNORE INTO lu_objrel(name) VALUES (?)",
+                       (CARRIED,))
     store._commit()
 
     time_field = schema.get("time_field")
@@ -342,10 +363,19 @@ def ingest_records(engine, schema: dict, records: Iterable[dict], *,
         if ret == "drop":
             rep.dropped += 1
             continue
-        canonical = ":".join(str(r.get(k, "")) for k in key_fields) \
-            if key_fields else None
+        if key_fields:
+            vals = [str(r.get(k, "") or "") for k in key_fields]
+            canonical = ":".join(vals) if any(vals) else None
+        else:
+            canonical = None
         ids = _message_ids(schema, r, rx)
-        arousal = (1.0 - freq[c] / top) if c is not None else 1.0
+        # When no classifier was supplied, arousal stays 0.0 (matching the
+        # report note); only records left unclassified by an active classifier
+        # score 1.0 ("unknown is interesting").
+        if classify is None:
+            arousal = 0.0
+        else:
+            arousal = (1.0 - freq[c] / top) if c is not None else 1.0
         class_rets.append(ret)
         walls.append(wall)
         canonicals.append(canonical)
@@ -358,19 +388,21 @@ def ingest_records(engine, schema: dict, records: Iterable[dict], *,
     # Grouping pass: sessions and deliveries over the surviving records.
     groups = []
     group_of: dict[int, object] = {}
+    rank_of: dict[int, int] = {}
     if group:
-        recs = [batch[bi] for bi in kept]
-        groups = []
-        idx_of = {id(r): n for n, r in enumerate(recs)}
+        # Pass positional indices rather than dict object ids so reused dict
+        # buffers in a streaming reader cannot collide.
+        positions = list(range(len(kept)))
         groups = assign(
-            recs,
-            session_of=lambda r: canonicals[idx_of[id(r)]],
-            messages_of=lambda r: id_lists[idx_of[id(r)]],
-            wall_of=lambda r: walls[idx_of[id(r)]],
+            positions,
+            session_of=lambda n: canonicals[n],
+            messages_of=lambda n: id_lists[n],
+            wall_of=lambda n: walls[n],
             gap_seconds=gap_seconds)
         for g in groups:
-            for pos in g.members:
+            for rank, pos in enumerate(g.members):
                 group_of[kept[pos]] = g
+                rank_of[pos] = rank
         rep.groups = sum(1 for g in groups if len(g.members) > 1)
         rep.singletons = sum(1 for g in groups if len(g.members) == 1)
 
@@ -401,7 +433,7 @@ def ingest_records(engine, schema: dict, records: Iterable[dict], *,
                 + [(MESSAGE_KIND, f"queue:{m}") for m in id_lists[n]])
         if g is not None:
             feats["member_of"] = g.canonical
-            feats["group_rank"] = g.members.index(n)
+            feats["group_rank"] = rank_of[n]
             rep.grouped_members += 1
             if id(g) not in emitted_group:
                 # The group episode leads its members: same file position as
@@ -453,40 +485,61 @@ def ingest_records(engine, schema: dict, records: Iterable[dict], *,
     message_ids: dict[str, str] = {}
     # Groups need their kinds registered the same way objects did: the
     # registry should name what exists rather than discover it later.
-    for kind in (SESSION, DELIVERY):
-        store.conn.execute("INSERT OR IGNORE INTO lu_kind(name) VALUES (?)",
-                           (kind,))
-    store._commit()
-    for (canonical, ids, wall, _kind, _g, _is_group), res in zip(meta, results):
-        if res.episode_id is None:
-            continue
-        rep.ingested += 1
-        ep = str(res.episode_id)
-        tau = res.tau
-        if canonical:
-            oid = session_ids.get(canonical)
-            if oid is None:
-                oid = store.get_or_create_object(
-                    domain_id=domain_id, kind=SESSION_KIND,
-                    canonical_name=canonical, wall=wall, tau=tau)
-                session_ids[canonical] = oid
-            rep.sightings += 1
-        for mid in ids:
-            qname = f"queue:{mid}"
-            moid = message_ids.get(qname)
-            if moid is None:
-                moid = store.get_or_create_object(
-                    domain_id=domain_id, kind=MESSAGE_KIND,
-                    canonical_name=qname, wall=wall, tau=tau)
-                message_ids[qname] = moid
-            rep.sightings += 1
+    store.begin_batch()
+    try:
+        for kind in (SESSION, DELIVERY):
+            store.conn.execute("INSERT OR IGNORE INTO lu_kind(name) VALUES (?)",
+                               (kind,))
+        group_ep_id: dict[int, tuple[str, float]] = {}
+        for (_c, _ids, _w, _k, g, is_group), res in zip(meta, results):
+            if is_group and g is not None and res.episode_id is not None:
+                group_ep_id[id(g)] = (str(res.episode_id), res.tau)
+        for (canonical, ids, wall, _kind, g, is_group), res in zip(meta, results):
+            if res.episode_id is not None:
+                rep.ingested += 1
+                ep = str(res.episode_id)
+                tau = res.tau
+                via_group = False
+            elif not is_group and g is not None and id(g) in group_ep_id:
+                # Member text was absorbed by its encoded group episode; still
+                # record its schema identities and carried edges using the group
+                # episode as evidence.
+                ep, tau = group_ep_id[id(g)]
+                via_group = True
+            else:
+                continue
             if canonical:
-                rel = store.add_object_relation(
-                    subject_id=session_ids[canonical], predicate=CARRIED,
-                    object_id=moid, provenance="schema",
-                    evidence_episode=ep)
-                if rel is not None:
-                    rep.relations += 1
+                oid = session_ids.get(canonical)
+                if oid is None:
+                    oid = store.get_or_create_object(
+                        domain_id=domain_id, kind=SESSION_KIND,
+                        canonical_name=canonical, wall=wall, tau=tau)
+                    session_ids[canonical] = oid
+                if via_group:
+                    store.link_sighting(ep, oid, channel="schema")
+                rep.sightings += 1
+            for mid in ids:
+                qname = f"queue:{mid}"
+                moid = message_ids.get(qname)
+                if moid is None:
+                    moid = store.get_or_create_object(
+                        domain_id=domain_id, kind=MESSAGE_KIND,
+                        canonical_name=qname, wall=wall, tau=tau)
+                    message_ids[qname] = moid
+                if via_group:
+                    store.link_sighting(ep, moid, channel="schema")
+                rep.sightings += 1
+                if canonical:
+                    rel = store.add_object_relation(
+                        subject_id=session_ids[canonical], predicate=CARRIED,
+                        object_id=moid, provenance="schema",
+                        evidence_episode=ep)
+                    if rel is not None:
+                        rep.relations += 1
+        store.commit_batch()
+    except Exception:
+        store.rollback_batch()
+        raise
 
     rep.sessions = len(session_ids)
     rep.messages = len(message_ids)

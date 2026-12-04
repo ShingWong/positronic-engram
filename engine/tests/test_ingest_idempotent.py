@@ -83,9 +83,9 @@ def _counts(e):
     }
 
 
-@pytest.mark.xfail(strict=True, reason=DEFECT)
-def test_reingest_same_records_is_idempotent():
-    """The plain case: the same input twice must not double the brain."""
+def test_reingest_same_records_same_engine_is_suppressed_by_gate():
+    """With arousal=0.0 (no classifier), the in-memory novelty gate rejects
+    exact repeats within the same engine process."""
     e = _engine()
     ingest_records(e, SCHEMA, RECS, stream="d:s")
     first = _counts(e)
@@ -93,6 +93,21 @@ def test_reingest_same_records_is_idempotent():
 
     ingest_records(e, SCHEMA, RECS, stream="d:s")
     assert _counts(e) == first
+
+
+@pytest.mark.xfail(strict=True, reason=DEFECT)
+def test_reingest_same_records_after_restart_is_idempotent():
+    """Across a process restart (fresh MemoryEngine over the same store),
+    re-ingesting the same input still duplicates episodes because there is no
+    persisted record-key dedup at the memeng layer."""
+    e = _engine()
+    ingest_records(e, SCHEMA, RECS, stream="d:s")
+    first = _counts(e)
+    assert first["episodes"] > 0, "harness ingested nothing; test is vacuous"
+
+    reopened = MemoryEngine(e.store, {"entity_extraction": False})
+    ingest_records(reopened, SCHEMA, RECS, stream="d:s")
+    assert _counts(reopened) == first
 
 
 @pytest.mark.xfail(strict=True, reason=DEFECT)

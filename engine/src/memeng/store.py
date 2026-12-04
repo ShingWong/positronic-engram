@@ -174,14 +174,14 @@ CREATE TABLE IF NOT EXISTS lu_objrel (
 INSERT OR IGNORE INTO lu_objrel(name) VALUES
  ('contains'),('part-of'),('brand-of'),('advertises'),('belongs-to'),
  ('references'),('variant-of'),('made-of'),('located-in'),('associated-with'),
- ('created-by'),('preceded-by');
+ ('created-by'),('preceded-by'),('carried');
 
 -- ── object layer (H19/H20 + characteristic grounding hierarchy) ──────
 CREATE TABLE IF NOT EXISTS lu_kind_object (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE);
 INSERT OR IGNORE INTO lu_kind_object(name) VALUES
  ('logo'),('signature'),('document'),('product'),('photo'),('scene'),
- ('chart'),('screenshot'),('device'),('place'),('other');
+ ('chart'),('screenshot'),('device'),('place'),('entity'),('other');
 
 CREATE TABLE IF NOT EXISTS lu_charlevel (
   id INTEGER PRIMARY KEY, name TEXT UNIQUE);
@@ -281,6 +281,12 @@ class SQLiteStore:
     # crash must not cost recent commits. `normal` trades that for throughput
     # and is only coherent under WAL.
     _SYNC = {"full": 2, "normal": 1}
+    _EPISODE_COLUMNS = frozenset({
+        "stream", "domain_id", "kind", "wall", "mono", "tau",
+        "persons_json", "subject_norm", "salience", "tier", "strength",
+        "provenance", "fuzz_lo", "fuzz_hi", "precision_src", "is_anchor",
+        "features_json", "level", "body_embed", "body_text",
+    })
 
     def __init__(self, path: str = ":memory:", *,
                  durability: str = "full") -> None:
@@ -369,6 +375,22 @@ class SQLiteStore:
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS ep_msgid ON episode("
             "json_extract(features_json,'$.message_id'))")
+        # Ensure lookup tables include runtime kinds/predicates written by
+        # engine.py and ingest.py so PRAGMA foreign_keys=ON stays valid on
+        # pre-existing databases too.
+        self.conn.execute(
+            "INSERT OR IGNORE INTO lu_kind_object(name) VALUES('entity')")
+        self.conn.execute(
+            "INSERT OR IGNORE INTO lu_objrel(name) VALUES('carried')")
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def __enter__(self) -> SQLiteStore:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _commit(self) -> None:
         if not self._in_batch:
@@ -382,6 +404,11 @@ class SQLiteStore:
     def commit_batch(self) -> None:
         self._in_batch = False
         self.conn.commit()
+
+    def rollback_batch(self) -> None:
+        self._in_batch = False
+        if self.conn.in_transaction:
+            self.conn.rollback()
 
     def invalidate_caches(self) -> None:
         self._rules_cache.clear()
@@ -495,12 +522,17 @@ class SQLiteStore:
         bump = float(weight)
         if bump <= 0:
             return
+        init_weight = min(1.0, 0.5 + bump)
+        touched = False
         for pid in pids or ():
             self.conn.execute(
                 "INSERT INTO person(pid,weight) VALUES(?, ?) "
                 "ON CONFLICT(pid) DO UPDATE SET weight="
-                "MIN(1.0, weight + excluded.weight)", (pid, bump))
+                "MIN(1.0, weight + ?)", (pid, init_weight, bump))
             self._person_cache.pop(pid, None)
+            touched = True
+        if touched:
+            self._commit()
 
     def decay_person_weights(self, *, rate: float = 0.01) -> int:
         """Regression toward the 0.5 prior, for people with no new evidence.
@@ -537,9 +569,12 @@ class SQLiteStore:
             "last_event_wall=COALESCE(?, last_event_wall) WHERE stream=?",
             (tau, mono, wall, stream))
         self._commit()
-        if stream in self._stream_cache:
-            self._stream_cache[stream]["tau"] = tau
-            self._stream_cache[stream]["mono"] = mono
+        cached = self._stream_cache.get(stream)
+        if cached is not None:
+            cached["tau"] = tau
+            cached["mono"] = mono
+            if wall is not None:
+                cached["last_event_wall"] = wall
 
     def iter_stream_times(self):
         """(stream, tau) for every stream. Used by idle accrual."""
@@ -582,6 +617,11 @@ class SQLiteStore:
         self._commit()
 
     def update_episode(self, episode_id: str, **cols: object) -> None:
+        if not cols:
+            return
+        bad = sorted(set(cols) - self._EPISODE_COLUMNS)
+        if bad:
+            raise ValueError(f"unknown episode column(s): {bad}")
         sets = ", ".join(f"{k}=?" for k in cols)
         self.conn.execute(f"UPDATE episode SET {sets} WHERE id=?",
                           (*cols.values(), episode_id))
@@ -598,7 +638,8 @@ class SQLiteStore:
         if not r:
             return None
         return EpisodeRecord(
-            id=uuid.UUID(r["id"]), stream=r["stream"], kind=r["kind"],
+            id=uuid.UUID(r["id"]), stream=r["stream"],
+            domain_id=r["domain_id"], kind=r["kind"],
             wall=datetime.fromisoformat(r["wall"]), mono=r["mono"],
             tau=r["tau"], persons=json.loads(r["persons_json"]),
             subject_norm=r["subject_norm"], salience=r["salience"],
@@ -686,8 +727,9 @@ class SQLiteStore:
         self._commit()
         r = self.conn.execute("SELECT * FROM causal_rule WHERE id=?",
                               (rule_id,)).fetchone()
-        if r:
-            self._rules_cache.pop(int(r["domain_id"]), None)
+        if not r:
+            raise KeyError(f"unknown rule_id: {rule_id}")
+        self._rules_cache.pop(int(r["domain_id"]), None)
         return dict(r)
 
     # -- misc ------------------------------------------------------------------
@@ -700,14 +742,41 @@ class SQLiteStore:
         self._commit()
 
     def set_embedding(self, episode_id: str, vec: list[float]) -> None:
-        import struct
         self.conn.execute(
             "UPDATE episode SET body_embed=? WHERE id=?",
             (struct.pack(f"<{len(vec)}f", *vec), episode_id))
         self._commit()
 
-    def iter_embeddings(self) -> list[tuple[str, list[float]]]:
+    def embedding_ids(self, stream: str | None = None) -> set[str]:
+        """IDs of episodes carrying a stored embedding (no BLOB decode)."""
+        if stream is not None:
+            rows = self.conn.execute(
+                "SELECT id FROM episode WHERE body_embed IS NOT NULL "
+                "AND stream=?", (stream,)).fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT id FROM episode WHERE body_embed IS NOT NULL"
+            ).fetchall()
+        return {str(r[0]) for r in rows}
+
+    def iter_embeddings(self, ids: list[str] | set[str] | None = None
+                        ) -> list[tuple[str, list[float]]]:
         out = []
+        if ids is not None:
+            id_list = list(ids)
+            if not id_list:
+                return []
+            # Chunk to stay well under SQLite's parameter limit.
+            for i in range(0, len(id_list), 500):
+                chunk = id_list[i:i + 500]
+                q = ("SELECT id, body_embed FROM episode "
+                     "WHERE body_embed IS NOT NULL AND id IN "
+                     f"({','.join('?' * len(chunk))})")
+                for r in self.conn.execute(q, tuple(chunk)):
+                    n = len(r["body_embed"]) // 4
+                    vec = list(struct.unpack(f"<{n}f", r["body_embed"]))
+                    out.append((r["id"], vec))
+            return out
         for r in self.conn.execute(
                 "SELECT id, body_embed FROM episode "
                 "WHERE body_embed IS NOT NULL"):
@@ -717,13 +786,14 @@ class SQLiteStore:
         return out
 
     def fts_upsert(self, episode_id: str, text: str) -> None:
+        self.conn.execute("DELETE FROM episode_fts WHERE id=?", (episode_id,))
         self.conn.execute(
             "INSERT INTO episode_fts(id,text_content) VALUES(?,?)",
             (episode_id, text))
         self._commit()
 
     def delete_episode(self, episode_id: str) -> bool:
-        """Delete one episode + its FTS row + sightings, one commit.
+        """Delete one episode + its FTS row + sightings + edges + residue.
 
         Returns True when a row existed. (Prune never deletes — it only
         re-levels — so this is the single delete path.)
@@ -734,25 +804,30 @@ class SQLiteStore:
                           (episode_id,))
         self.conn.execute(
             "DELETE FROM object_sighting WHERE episode_id=?", (episode_id,))
+        self.conn.execute(
+            "DELETE FROM anchor_edge WHERE episode_id=? OR anchor_id=?",
+            (episode_id, episode_id))
+        self.conn.execute(
+            "DELETE FROM residue WHERE episode_id=?", (episode_id,))
         self._commit()
         return cur.rowcount > 0
 
     def recent_candidates(self, k: int = 24,
                           stream: str | None = None) -> list[str]:
-        """Recent non-empty episodes for the recency channel (indexed)."""
+        """Recent non-empty live episodes for the recency channel (indexed)."""
         q = ("SELECT id FROM episode WHERE level='event' "
-             "AND COALESCE(subject_norm,'') != '' ")
+             "AND COALESCE(subject_norm,'') != '' "
+             "AND json_extract(features_json,'$.superseded_by') IS NULL ")
         args: list = []
         if stream:
             q += "AND stream=? "
             args.append(stream)
         q += "ORDER BY tau DESC LIMIT ?"
         rows = self.conn.execute(q, (*args, k)).fetchall()
-        return [r[0] if isinstance(r[0], str) else r[0][0] if False else
-                (r[0]) for r in rows]
+        return [r[0] for r in rows]
 
     def stream_neighbors(self, episode_id: str, window: int) -> list[str]:
-        """τ-adjacent episodes (same stream) around an episode, ±window.
+        """τ-adjacent live episodes (same stream) around an episode, ±window.
 
         Per-message chunking splits a fact from its context; this reunites the
         premise and answer messages by returning the closest `window` episodes
@@ -764,35 +839,40 @@ class SQLiteStore:
         if not row:
             return []
         stream, tau = row["stream"], row["tau"]
+        live = ("AND level='event' "
+                "AND json_extract(features_json,'$.superseded_by') IS NULL ")
         before = self.conn.execute(
-            "SELECT id FROM episode WHERE stream=? AND tau < ? "
+            f"SELECT id FROM episode WHERE stream=? AND tau < ? {live}"
             "ORDER BY tau DESC LIMIT ?", (stream, tau, window)).fetchall()
         after = self.conn.execute(
-            "SELECT id FROM episode WHERE stream=? AND tau > ? "
+            f"SELECT id FROM episode WHERE stream=? AND tau > ? {live}"
             "ORDER BY tau ASC LIMIT ?", (stream, tau, window)).fetchall()
         ids = [r[0] for r in reversed(before)] + [episode_id] + \
               [r[0] for r in after]
         return ids
 
     def fts_search(self, query: str, k: int = 8,
-                   kind: str | None = None) -> list[str]:
+                   kind: str | None = None,
+                   stream: str | None = None) -> list[str]:
         # Superseded episodes (features_json.superseded_by set by dedup
         # reconciliation) are archival history, not retrievable content:
         # they must never spend a pool slot on a dead copy.
-        live = "AND json_extract(e.features_json,'$.superseded_by') IS NULL"
+        conds = ["episode_fts MATCH ?",
+                 "json_extract(e.features_json,'$.superseded_by') IS NULL"]
+        args: list = [query]
+        if kind:
+            conds.append("e.kind = ?")
+            args.append(kind)
+        if stream:
+            conds.append("e.stream = ?")
+            args.append(stream)
+        sql = ("SELECT f.id FROM episode_fts f "
+               "JOIN episode e ON e.id = f.id "
+               f"WHERE {' AND '.join(conds)} "
+               "ORDER BY rank LIMIT ?")
+        args.append(k)
         try:
-            if kind:
-                rows = self.conn.execute(
-                    "SELECT f.id FROM episode_fts f "
-                    "JOIN episode e ON e.id = f.id "
-                    f"WHERE episode_fts MATCH ? AND e.kind = ? {live} "
-                    "ORDER BY rank LIMIT ?", (query, kind, k)).fetchall()
-            else:
-                rows = self.conn.execute(
-                    "SELECT f.id FROM episode_fts f "
-                    "JOIN episode e ON e.id = f.id "
-                    f"WHERE episode_fts MATCH ? {live} "
-                    "ORDER BY rank LIMIT ?", (query, k)).fetchall()
+            rows = self.conn.execute(sql, tuple(args)).fetchall()
         except sqlite3.Error:
             return []
         return [r["id"] for r in rows]

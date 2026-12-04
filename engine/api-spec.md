@@ -53,22 +53,26 @@ schema/rule/τ state still advances. This makes counterfactual replay exact.
 
 Convenience alias for `new_event(event, store=False, handlers=handlers)`.
 
-## `prune(tau_now: float | None = None) -> PruneReport`
+## `prune(tau_now: float | None = None, *, domain: str | None = None, decay_axis: str = "tau", wall_now: float | None = None) -> PruneReport`
 
-H15 ladder pass over all streams (or one):
-- episodes whose `strength × exp(−Δτ/S)` < merge_floor → merged into their
-  day-token (create if absent); day-tokens older than week horizon →
-  week-token references
+H15 ladder pass over all domains (or one when `domain` is given):
+- deduplicates exact and near-duplicate copies within `dedup_span_seconds` (honoring per-episode `retention_profile` overrides, skipping `archival`)
+- episodes whose `exp(−age/S)` < `prune_merge` → demoted to `day_token`; below `prune_expire` → demoted to `week_token` with tombstone residue written (`usage_count`, person set, anchor edges survive); deduped episodes are not double-counted
+- `decay_axis="wall"` measures `age` in calendar days against `wall_now`
 - flashbulb tier skipped entirely
-- tombstone residue written: usage_count, person set, anchor edges survive
-**PruneReport**: `{day_merged, week_merged, expired, residues, scanned}`.
+- object dormancy/forgetting ladder scoped to `domain` when provided, with per-domain `prune_boundary` tracking in `meta`
+- runs atomically inside a single batch transaction (commits on exit, rolls back on error)
+
+**PruneReport**: `{scanned, day_merged, week_merged, expired, residues, deduped, objects_dormant, objects_forgotten, objects_renewed}`.
 Deterministic given store state; safe to run repeatedly.
 
-## `activate(cue: Cue, k: int = 8) -> list[Activation]`
+## `activate(cue: Cue, k: int = 8, consolidation: str | None = None, context_window: int = 0) -> list[Activation]`
 
-*(v0 minimal)* rank episodes by decayed activation = base-level(τ distance,
-strength) + embedding similarity (when store supports it) + person boost.
-Full spreading-activation arrives with constellation walks.
+Fused fuzzy recall across lexical (FTS5 with quoted-AND/OR fallback), semantic (L2-normalized cosine similarity via `FlatVectorIndex`), and object-identity channels, combined with RRF and `participant_boost` (1.3× for matching `persons` or `objects`):
+- `cue["stream"]` restricts all channels (FTS5, vector, object domain, and recency fallback) to that stream
+- episodes marked with `features.superseded_by` are excluded before fusion and before deciding whether to use the recency fallback
+- `consolidation` supports `None`, `"only"`, or `"first"`
+- `context_window=N` expands each hit's snippet with ±N live τ-adjacent episodes in the same stream
 
 ## Trigger delivery
 

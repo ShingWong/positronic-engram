@@ -24,9 +24,8 @@
 
 """Fuzzy retrieval channels: flat vector index, RRF fusion.
 
-FlatVectorIndex: exact cosine over float32 vectors.
-- numpy BLAS path when available (matrix cached until dirty)
-- pure-python fallback otherwise
+FlatVectorIndex: exact L2-normalized cosine similarity over float32 vectors
+using numpy BLAS (normalized matrix cached until dirty).
 Swap targets when scale demands: sqlite-vec, pgvector, paper-2 engine.
 """
 from __future__ import annotations
@@ -57,13 +56,16 @@ class FlatVectorIndex:
         return len(self._vecs)
 
     def _rebuild(self) -> None:
-        """Rebuild matrix only when dirty; clear flag immediately."""
+        """Rebuild L2-normalized matrix only when dirty; clear flag immediately."""
         self._ids = list(self._vecs.keys())
         try:
             import numpy as np
             if self._vecs:
-                self._mat = np.asarray(
+                mat = np.asarray(
                     [self._vecs[i] for i in self._ids], dtype=np.float32)
+                norms = np.linalg.norm(mat, axis=1, keepdims=True)
+                norms = np.where(norms > 0, norms, 1.0)
+                self._mat = mat / norms
             else:
                 self._mat = None
         except ImportError:
@@ -72,7 +74,7 @@ class FlatVectorIndex:
 
     def search(self, qvec, k: int = 8,
                candidates=None) -> list[tuple[str, float]]:
-        if not self._vecs:
+        if not self._vecs or k <= 0:
             return []
         if self._dirty or self._mat is None:
             self._rebuild()
@@ -82,13 +84,25 @@ class FlatVectorIndex:
         q = np.asarray([float(x) for x in qvec], dtype=np.float32)
         if q.ndim != 1 or q.shape[0] != self._mat.shape[1]:
             return []                   # incompatible cue dimension
-        qn = float(np.linalg.norm(q)) or 1e-9
-        sims = (self._mat @ (q / qn))
-        idx = np.argsort(-sims)[:k]
-        out = [(self._ids[i], float(sims[i])) for i in idx]
+        qn = float(np.linalg.norm(q))
+        if qn == 0.0:
+            return []
+        sims = self._mat @ (q / qn)
         if candidates is not None:
-            out = [(eid, s) for eid, s in out if eid in candidates]
-        return out
+            cand_set = set(candidates)
+            if not cand_set:
+                return []
+            order = np.argsort(-sims)
+            out: list[tuple[str, float]] = []
+            for i in order:
+                eid = self._ids[int(i)]
+                if eid in cand_set:
+                    out.append((eid, float(sims[int(i)])))
+                    if len(out) >= k:
+                        break
+            return out
+        idx = np.argsort(-sims)[:k]
+        return [(self._ids[int(i)], float(sims[int(i)])) for i in idx]
 
 
 def rrf_fuse(channels: list[list[str]], k: int = 8,

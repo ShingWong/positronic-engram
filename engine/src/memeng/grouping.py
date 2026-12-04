@@ -1,6 +1,25 @@
 # =====================================================================
-# Project Positronic
+# Project Positronic — Polytemporal Cognitive Engram Memory Substrate
 # Copyright (C) 2026 Shing Wong. All Rights Reserved.
+# =====================================================================
+# This program is DUAL-LICENSED. You may redistribute and/or modify it
+# under the terms of the GNU Affero General Public License as published by the
+# Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version.
+#
+# Alternatively, commercial entities, multi-tenant instances, and Managed
+# Service Providers (MSPs) may utilize this program under a separate,
+# proprietary Commercial License Waiver issued directly by the copyright
+# holder, completely exempt from the network-use copyleft restrictions of
+# the AGPLv3 Section 13.
+#
+# This program is distributed in the hope that it will be useful, but
+# WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+# Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://gnu.org>.
 # =====================================================================
 
 """Session grouping: lines in, sessions and deliveries out.
@@ -91,10 +110,15 @@ def assign(records: list[dict], *, session_of, messages_of, wall_of,
     def current(key: str, kind: str, wall: datetime) -> Group:
         g = open_groups.get(key)
         if g is not None and g.kind == kind:
-            gap = (wall - g.last_wall).total_seconds() \
+            gap = abs((wall - g.last_wall).total_seconds()) \
                 if g.last_wall is not None else 0.0
+            new_first = min(g.first_wall, wall) \
+                if g.first_wall is not None else wall
+            new_last = max(g.last_wall, wall) \
+                if g.last_wall is not None else wall
+            new_span = (new_last - new_first).total_seconds()
             if gap <= gap_seconds and \
-                    g.span_seconds <= max_span_seconds and \
+                    new_span <= max_span_seconds and \
                     len(g.members) < max_lines:
                 return g
             closed_ids.add(id(g))
@@ -136,9 +160,10 @@ def assign(records: list[dict], *, session_of, messages_of, wall_of,
                 continue
             g = current(sess, SESSION, wall)
         g.members.append(i)
-        if g.first_wall is None:
+        if g.first_wall is None or wall < g.first_wall:
             g.first_wall = wall
-        g.last_wall = wall
+        if g.last_wall is None or wall > g.last_wall:
+            g.last_wall = wall
 
     done.extend(g for g in open_groups.values() if id(g) not in closed_ids)
     # Deterministic order: first appearance in the file.

@@ -125,7 +125,7 @@ Both scale **×3** for entities with ≥3 sightings (repetition protects). Set `
 | `renew_ratio` | fraction of the elapsed interval added to an entity's survival clock when it is found still load-bearing at prune time | τ/τ |
 | `renew_max` | absolute cap on `last_renewal_tau` — an eternally-mentioned entity cannot become de-facto immortal | τ |
 
-The mechanism: when an entity **would** be forgotten (`Δτ ≥ obj_forget`), prune first asks *"is it still load-bearing?"* — named in a **consolidation** episode since the last prune, **or** re-sighted ≥2 times in real episodes since the last prune. If yes, its clock extends by `renew_ratio × (now − anchor)` (interval-based; the proportional update is the Rescorla–Wagner law) instead of forgetting; if no, it decays on schedule. Retention is **re-earned each cycle** — the moment an entity stops being load-bearing (e.g. a deployment target you've finished using), the check fails and it fades naturally. The asymmetry that motivates this: retaining is one row in SQLite; losing is a full re-derivation.
+The mechanism: when an entity **would** be forgotten (`Δτ ≥ obj_forget`), prune first asks *"is it still load-bearing?"* — named in a **consolidation** episode since that domain's last prune boundary, **or** re-sighted ≥2 times in real episodes since that boundary. If yes, prune records `last_renewal_tau` and defers forgetting for this cycle; if no, it decays on schedule. (Note: `Δτ` is still measured from `last_seen_tau`, so renewal currently acts as a one-cycle deferral rather than cumulative interval growth — see `engine/tests/test_entities.py`.) Prune boundaries are tracked per domain so a busy domain cannot close the renewal window for a quieter domain. Retention is **re-earned each cycle** — the moment an entity stops being load-bearing, the check fails and it fades naturally. The asymmetry that motivates this: retaining is one row in SQLite; losing is a full re-derivation.
 
 ### Tuning guidance — the two dials that matter
 
@@ -218,7 +218,8 @@ dossier = engine.recall_object("message", "queue:303B1142F0D37")  # one identity
 Install (from the engine directory):
 
 ```bash
-pip install -e engine   # or: pip install --break-system-packages -e engine
+pip install -e engine            # or: pip install --break-system-packages -e engine
+pip install -e "engine[vision]"  # optional: Pillow for memeng.vision perceptual hashing
 ```
 
 ---

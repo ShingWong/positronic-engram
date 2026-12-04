@@ -32,13 +32,16 @@ from __future__ import annotations
 
 import statistics
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Sequence
 from contextlib import contextmanager
 
 
 class Telemetry:
-    def __init__(self) -> None:
-        self.stages: dict[str, list[float]] = defaultdict(list)
+    def __init__(self, *, max_samples: int = 10_000) -> None:
+        self._max_samples = max(1, int(max_samples))
+        self.stages: dict[str, deque[float]] = defaultdict(
+            lambda: deque(maxlen=self._max_samples))
         self.counters: dict[str, int] = defaultdict(int)
 
     @contextmanager
@@ -72,7 +75,7 @@ class Telemetry:
                f" reinforced={c.get('reinforced', 0)} events={c.get('events', 0)}"
 
 
-def _pct(vals: list[float], p: float) -> float:
+def _pct(vals: Sequence[float] | deque[float], p: float) -> float:
     if not vals:
         return 0.0
     s = sorted(vals)
