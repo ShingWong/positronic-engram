@@ -34,8 +34,12 @@ import sqlite3
 import struct
 import uuid
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING, ClassVar
 
 from .models import EpisodeRecord, Provenance, Tier
+
+if TYPE_CHECKING:
+    from typing import Self
 
 SCHEMA_VERSION = 2
 BRAIN_VERSION = 1
@@ -280,7 +284,7 @@ class SQLiteStore:
     # the primary record and archival profiles promise never to forget, so a
     # crash must not cost recent commits. `normal` trades that for throughput
     # and is only coherent under WAL.
-    _SYNC = {"full": 2, "normal": 1}
+    _SYNC: ClassVar[dict[str, int]] = {"full": 2, "normal": 1}
     _EPISODE_COLUMNS = frozenset({
         "stream", "domain_id", "kind", "wall", "mono", "tau",
         "persons_json", "subject_norm", "salience", "tier", "strength",
@@ -386,7 +390,7 @@ class SQLiteStore:
     def close(self) -> None:
         self.conn.close()
 
-    def __enter__(self) -> SQLiteStore:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
